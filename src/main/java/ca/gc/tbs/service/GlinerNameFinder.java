@@ -26,7 +26,8 @@ public class GlinerNameFinder {
   private static final List<EntityDefinition> ENTITIES =
       List.of(new EntityDefinition(PERSON, "A person's name"));
   private static final String VARIANT = "onnx_quantized";
-  private static final float THRESHOLD = 0.5f;
+  // Floor is below the removal cutoff so names scored 0.3 to 0.49 can be reviewed.
+  private static final float EXTRACT_THRESHOLD = 0.3f;
 
   // Cron pods are fresh and limited to one CPU. The default writes an optimized copy of the model
   // beside the original and starts one ONNX thread per node core.
@@ -72,9 +73,15 @@ public class GlinerNameFinder {
     }
   }
 
-  /** Person-name spans in the content as character offsets. */
+  /**
+   * Person-name spans in the content, with the matched text and the model score. The score is kept
+   * so cleaning can remove a confident name and still report a weaker one for review.
+   */
   public List<NameSpan> find(String content) {
-    List<EntitySpan> people = model.extract(content, THRESHOLD).getOrDefault(PERSON, List.of());
-    return people.stream().map(span -> new NameSpan(span.start(), span.end())).toList();
+    List<EntitySpan> people =
+        model.extract(content, EXTRACT_THRESHOLD).getOrDefault(PERSON, List.of());
+    return people.stream()
+        .map(span -> new NameSpan(span.start(), span.end(), span.text(), span.confidence()))
+        .toList();
   }
 }

@@ -6,7 +6,11 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import ca.gc.tbs.service.ContentService.CleanResult;
+import ca.gc.tbs.service.ContentService.Label;
+import ca.gc.tbs.service.ContentService.NameMiss;
 import ca.gc.tbs.service.ContentService.NameSpan;
+import ca.gc.tbs.service.ContentService.Source;
 import java.util.List;
 import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
@@ -248,5 +252,120 @@ class ContentServiceTest {
 
     assertThat(contentService.cleanNames("JOSÉ René Smith", List.of(new NameSpan(0, 15))))
         .isEqualTo("JOSÉ [NAME/NOM]");
+  }
+
+  @Test
+  void redactsANameAtTheRemovalCutoff() {
+    passProfanityThrough();
+    String content = "Je suis Marie Tremblay.";
+    when(nameFinder.find(content)).thenReturn(List.of(new NameSpan(8, 22, "Marie Tremblay", 0.5f)));
+
+    CleanResult result = contentService.cleanWithCounts(content);
+
+    assertThat(result.content()).isEqualTo("Je suis [NAME/NOM].");
+    assertThat(result.count(Label.NAME)).isEqualTo(1);
+    assertThat(result.source(Label.NAME)).isEqualTo(Source.GLINER);
+    assertThat(result.misses()).isEmpty();
+    assertThat(contentService.cleanContent(content)).isEqualTo(result.content());
+  }
+
+  @Test
+  void keepsANameBelowTheRemovalCutoffAndReportsItAsAMiss() {
+    passProfanityThrough();
+    String content = "Je suis Marie Tremblay.";
+    when(nameFinder.find(content))
+        .thenReturn(List.of(new NameSpan(8, 22, "Marie Tremblay", 0.49f)));
+
+    CleanResult result = contentService.cleanWithCounts(content);
+
+    assertThat(result.content()).isEqualTo(content);
+    assertThat(result.count(Label.NAME)).isZero();
+    assertThat(result.hadRedaction()).isFalse();
+    assertThat(result.misses()).containsExactly(new NameMiss("Marie Tremblay", 8, 22, 0.49f));
+  }
+
+  @Test
+  void reportsANameAtTheReviewFloorAsAMiss() {
+    passProfanityThrough();
+    String content = "Je suis Marie Tremblay.";
+    when(nameFinder.find(content)).thenReturn(List.of(new NameSpan(8, 22, "Marie Tremblay", 0.3f)));
+
+    CleanResult result = contentService.cleanWithCounts(content);
+
+    assertThat(result.content()).isEqualTo(content);
+    assertThat(result.misses()).containsExactly(new NameMiss("Marie Tremblay", 8, 22, 0.3f));
+  }
+
+  @Test
+  void ignoresANameBelowTheReviewFloor() {
+    passProfanityThrough();
+    String content = "Je suis Marie Tremblay.";
+    when(nameFinder.find(content))
+        .thenReturn(List.of(new NameSpan(8, 22, "Marie Tremblay", 0.29f)));
+
+    CleanResult result = contentService.cleanWithCounts(content);
+
+    assertThat(result.content()).isEqualTo(content);
+    assertThat(result.misses()).isEmpty();
+    assertThat(result.counts()).isEmpty();
+  }
+
+  @Test
+  void peelLeavesALowScoreSpanVisible() {
+    String content = "John Smith called me.";
+
+    assertThat(contentService.cleanNames(content, List.of(new NameSpan(0, 10, "John Smith", 0.4f))))
+        .isEqualTo(content);
+  }
+
+  @Test
+  void countsRegexHitsAsRules() {
+    passProfanityThrough();
+
+    CleanResult emailAndPhone =
+        contentService.cleanWithCounts("Email me at jane.doe@example.com or call 613-555-0199.");
+    assertThat(emailAndPhone.content())
+        .isEqualTo("Email me at [EMAIL/COURRIEL] or call [PHONE/TÉLÉPHONE].");
+    assertThat(emailAndPhone.count(Label.EMAIL)).isEqualTo(1);
+    assertThat(emailAndPhone.count(Label.PHONE)).isEqualTo(1);
+    assertThat(emailAndPhone.source(Label.EMAIL)).isEqualTo(Source.RULES);
+    assertThat(emailAndPhone.source(Label.PHONE)).isEqualTo(Source.RULES);
+    assertThat(emailAndPhone.hadRedaction()).isTrue();
+
+    CleanResult postalAndSin =
+        contentService.cleanWithCounts("My postal code K1A 0B1 and SIN 046 454 286 were rejected.");
+    assertThat(postalAndSin.count(Label.POSTAL_CODE)).isEqualTo(1);
+    assertThat(postalAndSin.count(Label.SIN)).isEqualTo(1);
+
+    CleanResult passport = contentService.cleanWithCounts("My passport AB123456 expired.");
+    assertThat(passport.count(Label.PASSPORT)).isEqualTo(1);
+
+    CleanResult address = contentService.cleanWithCounts("I live at 123 Main Street now.");
+    assertThat(address.count(Label.ADDRESS)).isEqualTo(1);
+    assertThat(address.source(Label.ADDRESS)).isEqualTo(Source.RULES);
+  }
+
+  @Test
+  void countsEachNameLabelWrittenAfterPeeling() {
+    passProfanityThrough();
+    String content = "John teacher Smith said hi.";
+    when(nameFinder.find(content))
+        .thenReturn(List.of(new NameSpan(0, 18, "John teacher Smith", 0.9f)));
+
+    CleanResult result = contentService.cleanWithCounts(content);
+
+    assertThat(result.content()).isEqualTo("[NAME/NOM] teacher [NAME/NOM] said hi.");
+    assertThat(result.count(Label.NAME)).isEqualTo(2);
+  }
+
+  @Test
+  void countsTwoEmailsInOneComment() {
+    passProfanityThrough();
+
+    CleanResult result = contentService.cleanWithCounts("Write to a@example.com or b@example.com.");
+
+    // The email pattern takes a trailing period, so the last label has no period after it.
+    assertThat(result.content()).isEqualTo("Write to [EMAIL/COURRIEL] or [EMAIL/COURRIEL]");
+    assertThat(result.count(Label.EMAIL)).isEqualTo(2);
   }
 }

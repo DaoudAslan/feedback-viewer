@@ -3,7 +3,9 @@ package ca.gc.tbs.service;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.MatchResult;
 import java.util.regex.Matcher;
@@ -69,7 +71,7 @@ public class ContentService {
    * What replaces each kind of personal information. Bilingual, so one search finds a type across
    * English and French comments.
    */
-  enum Label {
+  public enum Label {
     NAME("[NAME/NOM]"),
     EMAIL("[EMAIL/COURRIEL]"),
     PHONE("[PHONE/TÉLÉPHONE]"),
@@ -85,6 +87,12 @@ public class ContentService {
     }
   }
 
+  /** Regex rules count as Rules. Person names found by GLiNER count as GLiNER. */
+  public enum Source {
+    RULES,
+    GLINER
+  }
+
   // A label already in the content, so name cleaning leaves it alone
   private static final Pattern LABEL_PATTERN =
       Pattern.compile(
@@ -97,6 +105,12 @@ public class ContentService {
 
   // Words this short stay visible inside a person-name span
   private static final int MAX_VISIBLE_WORD_LENGTH = 3;
+
+  // Names at or above this score are removed. The published comment keeps the same removal rule.
+  static final float NAME_REDACT_SCORE = 0.5f;
+
+  // Names from the extract floor up to the removal cutoff stay visible and are reported as misses.
+  static final float NAME_REVIEW_SCORE = 0.3f;
 
   private final BadWords badWords;
   private final CleanupWords cleanupWords;
@@ -114,12 +128,22 @@ public class ContentService {
 
   /**
    * Replaces personal information with a label saying what was hidden, such as [PHONE/TÉLÉPHONE].
+   * Callers that only need the cleaned text, including Top Task Survey, keep using this method.
    */
   public String cleanContent(String content) {
+    return cleanWithCounts(content).content();
+  }
+
+  /**
+   * Cleans one comment and returns the redaction counts and name near misses found in it. Counts
+   * stay in memory on this result until a later step stores them.
+   */
+  public CleanResult cleanWithCounts(String content) {
     if (content.isEmpty()) {
-      return content;
+      return new CleanResult(content, Map.of(), List.of());
     }
     content = StringUtils.normalizeSpace(content);
+    var counts = new EnumMap<Label, Integer>(Label.class);
 
     var newContent = badWords.censor(content);
     if (!newContent.contentEquals(content)) {
@@ -127,95 +151,103 @@ public class ContentService {
       logger.debug("Profanity filtered");
     }
 
-    newContent = this.cleanPostalCode(content);
-    if (!newContent.contentEquals(content)) {
-      content = newContent;
-      logger.debug("Postal code cleaned");
+    content = replaceAndCount(counts, Label.POSTAL_CODE, this.cleanPostalCode(content));
+    content = replaceAndCount(counts, Label.PHONE, this.cleanPhoneNumber(content));
+    content = replaceAndCount(counts, Label.PASSPORT, this.cleanPassportNumber(content));
+    content = replaceAndCount(counts, Label.SIN, this.cleanSIN(content));
+    content = replaceAndCount(counts, Label.EMAIL, this.cleanEmailAddress(content));
+    content = replaceAndCount(counts, Label.ADDRESS, this.cleanStreetAddress(content));
+
+    List<NameSpan> found = nameFinder.find(content);
+    var misses = new ArrayList<NameMiss>();
+    var toRedact = new ArrayList<NameSpan>();
+    for (NameSpan span : found) {
+      if (span.score() >= NAME_REDACT_SCORE) {
+        toRedact.add(span);
+      } else if (span.score() >= NAME_REVIEW_SCORE) {
+        // Below the removal cutoff the name stays in the published comment for review.
+        misses.add(toMiss(content, span));
+      }
     }
 
-    newContent = this.cleanPhoneNumber(content);
-    if (!newContent.contentEquals(content)) {
-      content = newContent;
-      logger.debug("Phone number cleaned");
-    }
-
-    newContent = this.cleanPassportNumber(content);
-    if (!newContent.contentEquals(content)) {
-      content = newContent;
-      logger.debug("Passport number cleaned");
-    }
-
-    newContent = this.cleanSIN(content);
-    if (!newContent.contentEquals(content)) {
-      content = newContent;
-      logger.debug("SIN cleaned");
-    }
-
-    newContent = this.cleanEmailAddress(content);
-    if (!newContent.contentEquals(content)) {
-      content = newContent;
-      logger.debug("Email address cleaned");
-    }
-
-    newContent = this.cleanStreetAddress(content);
-    if (!newContent.contentEquals(content)) {
-      content = newContent;
-      logger.debug("Street address cleaned");
-    }
-
-    newContent = this.cleanNames(content);
-    if (!newContent.contentEquals(content)) {
-      content = newContent;
+    NameCleaning names = cleanNameSpans(content, toRedact);
+    if (!names.content().contentEquals(content)) {
+      content = names.content();
       logger.debug("Names cleaned");
     }
+    if (names.redactions() > 0) {
+      counts.put(Label.NAME, names.redactions());
+    }
 
-    return content;
+    return new CleanResult(content, Map.copyOf(counts), List.copyOf(misses));
   }
 
-  private String cleanPostalCode(String content) {
+  /**
+   * Records how many replacements a cleaning step made. A step that changes nothing adds no count.
+   */
+  private String replaceAndCount(Map<Label, Integer> counts, Label label, Cleaning cleaned) {
+    if (cleaned.count() > 0) {
+      counts.merge(label, cleaned.count(), Integer::sum);
+      logger.debug("{} cleaned", label);
+    }
+    return cleaned.content();
+  }
+
+  private Cleaning cleanPostalCode(String content) {
     return replaceAll(POSTAL_CODE_PATTERN, content, Label.POSTAL_CODE.text);
   }
 
-  private String cleanPassportNumber(String content) {
+  private Cleaning cleanPassportNumber(String content) {
     return replaceAll(PASSPORT_PATTERN, content, Label.PASSPORT.text);
   }
 
-  private String cleanSIN(String content) {
+  private Cleaning cleanSIN(String content) {
     return replaceAll(SIN_PATTERN, content, Label.SIN.text);
   }
 
-  private String cleanPhoneNumber(String content) {
+  private Cleaning cleanPhoneNumber(String content) {
     String label = Label.PHONE.text;
-    content = replaceAll(PHONE_PATTERN_1, content, label);
-    return replaceAll(PHONE_PATTERN_2, content, label);
+    Cleaning first = replaceAll(PHONE_PATTERN_1, content, label);
+    Cleaning second = replaceAll(PHONE_PATTERN_2, first.content(), label);
+    return new Cleaning(second.content(), first.count() + second.count());
   }
 
-  private String cleanEmailAddress(String content) {
+  private Cleaning cleanEmailAddress(String content) {
     return replaceAll(EMAIL_PATTERN, content, Label.EMAIL.text);
   }
 
-  private String cleanStreetAddress(String content) {
+  private Cleaning cleanStreetAddress(String content) {
     String label = Label.ADDRESS.text;
-    content = replaceAll(ADDRESS_PATTERN_1, content, label);
-    content = replaceAll(ADDRESS_PATTERN_2, content, label);
-    content = replaceAll(ADDRESS_PATTERN_3, content, label);
-    return replaceAll(ADDRESS_PATTERN_4, content, label);
+    int count = 0;
+    Cleaning step = replaceAll(ADDRESS_PATTERN_1, content, label);
+    count += step.count();
+    step = replaceAll(ADDRESS_PATTERN_2, step.content(), label);
+    count += step.count();
+    step = replaceAll(ADDRESS_PATTERN_3, step.content(), label);
+    count += step.count();
+    step = replaceAll(ADDRESS_PATTERN_4, step.content(), label);
+    count += step.count();
+    return new Cleaning(step.content(), count);
   }
 
   /**
    * Replaces each match with the label, keeping whitespace the match took at either end: the phone
    * pattern takes the space before a number, which would join the label to the word before it.
    */
-  private static String replaceAll(Pattern pattern, String content, String label) {
-    return pattern
-        .matcher(content)
-        .replaceAll(
-            match -> {
-              String text = match.group();
-              String before = text.substring(0, text.length() - text.stripLeading().length());
-              String after = text.substring(text.stripTrailing().length());
-              return Matcher.quoteReplacement(before + label + after);
-            });
+  private static Cleaning replaceAll(Pattern pattern, String content, String label) {
+    int[] count = {0};
+    String cleaned =
+        pattern
+            .matcher(content)
+            .replaceAll(
+                match -> {
+                  count[0]++;
+                  String text = match.group();
+                  String before = text.substring(0, text.length() - text.stripLeading().length());
+                  String after = text.substring(text.stripTrailing().length());
+                  return Matcher.quoteReplacement(before + label + after);
+                });
+    return new Cleaning(cleaned, count[0]);
   }
 
   /** Cleans person names from content using GLiNER entity recognition. */
@@ -223,19 +255,62 @@ public class ContentService {
     return cleanNames(content, nameFinder.find(content));
   }
 
-  /** A person-name span as character offsets in the content, end exclusive. */
-  record NameSpan(int start, int end) {}
+  /**
+   * A person-name span as character offsets in the content, end exclusive, with the matched text
+   * and the model score. Peel tests pass offsets only; those spans score 1 so they are still
+   * removed.
+   */
+  record NameSpan(int start, int end, String text, float score) {
+    NameSpan(int start, int end) {
+      this(start, end, "", 1f);
+    }
+  }
+
+  /** Cleaned comment, redaction counts by marker, and name spans kept for review. */
+  public record CleanResult(String content, Map<Label, Integer> counts, List<NameMiss> misses) {
+    public int count(Label label) {
+      return counts.getOrDefault(label, 0);
+    }
+
+    public boolean hadRedaction() {
+      return counts.values().stream().anyMatch(n -> n > 0);
+    }
+
+    public Source source(Label label) {
+      return label == Label.NAME ? Source.GLINER : Source.RULES;
+    }
+  }
+
+  /** A name scored below the removal cutoff. The span text stays in the published comment. */
+  public record NameMiss(String text, int start, int end, float score) {}
+
+  /** Result of one regex cleaning step: the new text and how many matches were replaced. */
+  private record Cleaning(String content, int count) {}
+
+  /** Result of name cleaning: the new text and how many name labels were written. */
+  private record NameCleaning(String content, int redactions) {}
 
   /**
    * Replaces the words of each name span with the name label, except words that stay visible: a
    * word of 3 letters or less, a cleanup word, a word inside a whole cleanup phrase, an exact
    * allowed word, or a label put there by an earlier step. Consecutive hidden words get one label,
-   * so "John Smith" becomes "[NAME/NOM]".
+   * so "John Smith" becomes "[NAME/NOM]". Spans below the removal cutoff are left unchanged.
    */
   String cleanNames(String content, List<NameSpan> spans) {
-    if (spans.isEmpty()) {
-      return content;
+    return cleanNameSpans(content, spans).content();
+  }
+
+  private NameCleaning cleanNameSpans(String content, List<NameSpan> spans) {
+    var redactable = new ArrayList<NameSpan>();
+    for (NameSpan span : spans) {
+      if (span.score() >= NAME_REDACT_SCORE) {
+        redactable.add(span);
+      }
     }
+    if (redactable.isEmpty()) {
+      return new NameCleaning(content, 0);
+    }
+    spans = redactable;
 
     Set<String> allowedWords = getAllowedWords();
     List<MatchResult> labels = LABEL_PATTERN.matcher(content).results().toList();
@@ -288,7 +363,7 @@ public class ContentService {
     for (int i = hidden.size() - 1; i >= 0; i--) {
       sb.replace(hidden.get(i)[0], hidden.get(i)[1], label);
     }
-    return sb.toString();
+    return new NameCleaning(sb.toString(), hidden.size());
   }
 
   /** Sorted by start, with overlapping spans joined, so no text gets two labels. */
@@ -299,12 +374,28 @@ public class ContentService {
     for (NameSpan span : sorted) {
       if (!merged.isEmpty() && span.start() < merged.getLast().end()) {
         NameSpan last = merged.removeLast();
-        merged.add(new NameSpan(last.start(), Math.max(last.end(), span.end())));
+        merged.add(
+            new NameSpan(
+                last.start(),
+                Math.max(last.end(), span.end()),
+                last.text(),
+                Math.max(last.score(), span.score())));
       } else {
         merged.add(span);
       }
     }
     return merged;
+  }
+
+  /** Uses the finder text when present, otherwise the characters at the span offsets. */
+  private static NameMiss toMiss(String content, NameSpan span) {
+    String text = span.text();
+    if (text == null || text.isEmpty()) {
+      int start = Math.max(0, span.start());
+      int end = Math.min(content.length(), span.end());
+      text = start < end ? content.substring(start, end) : "";
+    }
+    return new NameMiss(text, span.start(), span.end(), span.score());
   }
 
   private static boolean isInsideLabel(MatchResult word, List<MatchResult> labels) {
